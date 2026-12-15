@@ -1,11 +1,12 @@
 # Lua Routine Extensions
 
-**Version 1.1.1 — Silverpine 1.7.3**
+**Version 1.1.2 — Silverpine 1.7.3**
 
 Adds six read-only schedule/NPC checks to custom-character Lua, with documentation
-designed to help the game's LLM generate valid, sensible routines. Both the Lua
-editor's **copy documentation** button and automatic routine generation receive
-the expanded function descriptions and routine-authoring guidance.
+designed to help the game's LLM generate valid, sensible routines. The Lua
+editor's **copy documentation** button includes the full reference. Automatic
+routine generation gets a shorter description of the same six queries to leave
+more room for the character and generated schedule.
 
 ## Installation and upgrading
 
@@ -42,6 +43,11 @@ automatic generation and clipboard documentation. This version:
   `Game.GetCurrentDay()` example to `World.GetCurrentDay()` and removes its
   unresolved `0.X`/`X` placeholders. This narrowly matches the stock routine
   prompt; other generation requests and character descriptions are preserved.
+- Checks the generated selector's name and compiles the Lua without running it
+  before Silverpine accepts it. A pluralized selector, incorrect capitalization,
+  or an echoed Lua code fence is corrected automatically. Other invalid headers
+  and compilation errors go through Silverpine's generation error dialog
+  instead of being saved. This check does not run for existing scripts.
 
 The guidance is embedded in the DLL; installing this README alone has no effect
 on generation. Model output still needs review. Better documentation cannot fix
@@ -87,8 +93,10 @@ Do not reconstruct base event intervals with modulo arithmetic.
 
 Pass actual quoted base NPC enum names or loaded custom NPC final names, such as
 `"Aldric"`. Name comparisons are case-insensitive. Do not use SILC filenames,
-family surnames, titles, routine IDs, or an invented `"self"` name. Unknown or
-unavailable NPCs return false and produce a warning once per unknown name.
+family surnames, titles, routine IDs, or an invented `"self"` name. Queries reject
+save-specific identifiers such as `CustomNPCSlot1`. Unknown or
+unavailable NPCs return false. The plugin logs each distinct Lua query warning
+once, up to 64 per game session.
 
 ### `NPC.IsVendorActive(npcName)` → boolean
 
@@ -116,14 +124,15 @@ Compares straight-line tile distance with a finite, non-negative maximum using
 Walls, doors, path length, and travel feasibility are ignored. This neither
 finds a meeting place nor checks that either NPC is free.
 
-All six queries are read-only. Wrong argument types/counts can still raise Lua
-argument errors; use the documented strings/numbers.
+All six queries are read-only. Missing arguments or values that cannot be read
+as the documented type return `false` (or `-1` for `Events.GetDaysUntil`) and
+log a warning. This does not catch errors evaluating arguments in Lua itself.
 
 ## Routine generation rules
 
 1. Output only Lua, starting with `function GetTargetRoutineID(hour)` and ending
-   with `end`. Automatic generation rejects leading prose, comments, fences, or
-   top-level helpers. Put any helpers and local variables inside the function.
+   with `end`. Avoid leading prose, comments, and fences. Put any helpers and
+   local variables inside the function.
 2. `hour` is an integer from 0 through 23. Cover every hour and always return a
    string matching an existing possible-routine ID or `"silverpine_leisure"`.
    Use every supplied ID in a sensible reachable branch when requested.
@@ -151,11 +160,14 @@ argument errors; use the documented strings/numbers.
 errand days, open-vendor checks, evening event use, complete hourly coverage,
 and optional-mod guards. It expects these **predefined** custom routine IDs:
 
-`sleep`, `eating`, `working`, `shop_at_bakery`, `shop_at_herbalist`, `drink_at_tavern`.
+`sleep`, `eating`, `working`, `sample_bakery_visit`, `sample_herbalist_visit`, `sample_tavern_visit`.
 
 Adapt those IDs to the character's actual list. Do not paste the example into a
 character lacking them. Its bakery and herbalist routines must target those
 shops, and its sleep routine must have the correct destination and sleep argument.
+Keep custom IDs distinct from the game's leisure and shopping IDs. If the
+previous leisure choice and a custom routine share an ID, Silverpine can skip
+the switch even when the destinations differ.
 
 For example, the bakery branch uses current vendor activity rather than the
 day-off event:
@@ -163,7 +175,7 @@ day-off event:
 ```lua
 if hour >= 9 and hour < 11 and day % 3 == 0 then
     if NPC and NPC.IsVendorActive and NPC.IsVendorActive("Hayden") then
-        return "shop_at_bakery"
+        return "sample_bakery_visit"
     end
 end
 ```
@@ -171,7 +183,40 @@ end
 If Hayden is closed, unavailable, or the extension is absent, execution continues
 to the example's work/leisure fallback. `day` comes from `World.GetCurrentDay()`.
 
+## Developer checks
+
+With the project under `Plugin Development` in Silverpine 1.7.3, run these from
+the project directory with PowerShell 7.4 or later:
+
+```powershell
+dotnet build -c Release
+pwsh -NoProfile -File Tests/Regression.ps1
+```
+
+The checks load the game's managed assemblies and the local build in a separate
+process. They cover a 420-day event cycle, Lua argument handling, tile-distance
+boundaries, generation and documentation, and the complete example. Live Unity
+component lookups and actual Harmony installation still require an in-game test.
+
 ## Changelog
+
+### 1.1.2
+
+- Event and base NPC lookups now match complete names case-insensitively.
+- Shortened the automatic schedule prompt while retaining the full editor reference.
+- Moved the example herbalist visit to 13:00, during Rosalyn's normal shop hours.
+- Capped distinct Lua query warnings at 64 per game session.
+- Kept other event checks available when Mirel is absent and rejected save-specific NPC slot IDs.
+- Handled null dialog entries, trailing whitespace, and Windows line endings in schedule prompts.
+- Limited prompt shortening to the plugin's own function entries and authoring guidance.
+- Avoided rebuilding the full event list, scanning base NPCs for custom names,
+  and formatting repeated unknown-name warnings.
+- Fixed exact diagonal distance comparisons and added safe results for missing
+  or mistyped arguments.
+- Isolated the runtime, editor, and generation hooks so one failing hook does
+  not prevent the others from loading.
+- Validated new AI routines before saving, protected quoted documentation
+  headers, and removed built-in leisure ID collisions from the example.
 
 ### 1.1.1
 

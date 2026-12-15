@@ -10,9 +10,10 @@ namespace LuaRoutineExtensions;
 [HarmonyPatch(typeof(LuaEntity), "Start")]
 internal static class WeekdayCompatibilityPatch
 {
-    private static void Postfix(LuaState ___luaState)
+    private static void Postfix(LuaState? ___luaState)
     {
-        if (___luaState.Environment["World"].TryRead<LuaTable>(out var world)
+        if (___luaState != null &&
+            ___luaState.Environment["World"].TryRead<LuaTable>(out var world)
             && world["GetWeekday"].Equals(LuaValue.Nil)
             && world["GetCurrentDayOfWeek"].TryRead<LuaFunction>(out var weekday))
         {

@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Text.RegularExpressions;
 
 namespace LuaRoutineExtensions;
 
@@ -66,7 +67,10 @@ internal static class RoutineDocumentation
         "Ignores walls, doors, path length and travel feasibility. It does not " +
         "find a meeting place, move either NPC, or prove either is free.";
 
+    private const string CatalogHeader = "--- AVAILABLE FUNCTIONS ---";
     internal const string ContextHeader = "--- CONTEXT ---";
+    private const string GenerationRequest =
+        "Create a daily routine script for an NPC with the following character description:";
     internal const string GuidanceHeader = "--- ROUTINE AUTHORING GUIDANCE (Lua Routine Extensions) ---";
 
     internal const string AuthoringGuidance = GuidanceHeader + "\n" +
@@ -87,7 +91,7 @@ internal static class RoutineDocumentation
         "fallback; it selects base-game leisure/shopping, not necessarily home.\n" +
         "4. Call only functions in AVAILABLE FUNCTIONS and supported standard " +
         "libraries, using Table.Function(...) syntax. The day API is " +
-        "World.GetCurrentDay(), never Game.GetCurrentDay(). World day starts at " +
+        "World.GetCurrentDay(). World day starts at " +
         "1. Compare weekday, season and weather strings with the documented " +
         "capitalization. require, OS, file, network and Unity APIs are unavailable.\n" +
         "5. Put sleep, meals and required work windows before optional errands " +
@@ -118,22 +122,119 @@ internal static class RoutineDocumentation
         "Answer with just the Lua script.";
 
     internal const string ImprovedVarietyInstruction =
-        "Add stable variety between days where suitable, for example " +
-        "World.GetCurrentDay() % 3 == 0 for an optional errand. " +
-        "Use only the supplied routine IDs and documented functions. " +
-        "Answer with just the complete Lua script, starting with " +
-        "function GetTargetRoutineID(hour) and ending with end.";
+        "Return one listed ID for every hour. Schedule sleep, meals and work first. " +
+        "Use stable day-based variety, e.g. World.GetCurrentDay() % 3 == 0. " +
+        "For optional mod calls guard the table and function, then use a listed " +
+        "fallback if unavailable. Output only Lua, starting with function " +
+        "GetTargetRoutineID(hour) and ending with end.";
+
+    // Match the whole registered entry, including input text. A mod may
+    // replace just one field of an otherwise identical function.
+    private static readonly Dictionary<string, string> CompactEntries = BuildCompactEntries();
+
+    private static Dictionary<string, string> BuildCompactEntries()
+    {
+        var entries = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var function in Plugin.CreateFunctions())
+        {
+            string title = $"Name: {function.tableName}.{function.fullName}\nInput: ";
+            string input = function.inputDocumentation;
+            string output = function.outputDocumentation;
+            string full = title + input + "\nOutput: " + output;
+            string compact = title + input.Replace(NpcNameInput, "Quoted, case-insensitive loaded NPC name.") +
+                "\nOutput: " + CompactOutput(output);
+            entries.Add(full, compact);
+            entries.Add(full.Replace("\n", "\r\n"), compact.Replace("\n", "\r\n"));
+        }
+        return entries;
+    }
+
+    private static readonly string WindowsGuidance = AuthoringGuidance.Replace("\n", "\r\n");
+
+    private static string CompactGenerationCatalog(string catalog)
+    {
+        string[] blocks = Regex.Split(catalog, @"(\r?\n\r?\n)");
+        for (int i = 0; i < blocks.Length; i += 2)
+        {
+            string block = blocks[i];
+            if (i == blocks.Length - 3 && blocks[i + 2].Length == 0 &&
+                (block == AuthoringGuidance || block == WindowsGuidance))
+                blocks[i] = blocks[i + 1] = "";
+            else if (CompactEntries.TryGetValue(block, out string compact))
+                blocks[i] = compact;
+        }
+        return string.Concat(blocks);
+    }
+
+    private static string CompactOutput(string output) =>
+        output switch
+        {
+            EventActivity =>
+                "Boolean: active today, false if invalid/unavailable. " +
+                "HaydensDayOff closes the bakery; RosalynVisitingFriend and CelandineVisitingCapital " +
+                "are capital trips; AldricSleepIn delays opening; OrianaMountains is a mountain trip; " +
+                "MirelAtTavern and OrsonAtTavern are planned stays. Check vendors separately.",
+            EventDays =>
+                "Days until scheduled: 0 today, positive later, -1 unavailable. " +
+                "Compare explicitly. Use Events.IsActive for active status.",
+            VendorActivity =>
+                "Boolean: vendor is open now. Use for shopping; false if unavailable.",
+            BaseRoutineActivity =>
+                "Boolean: exact underlying activity, ignoring overrides. False if unavailable.",
+            GivenKeys =>
+                "Boolean: NPC gave keys to the player. False if unavailable.",
+            WithinDistance =>
+                "Boolean: straight-line tile distance <= maximumDistance. False if invalid/unavailable.",
+            _ => output
+        };
+
+    // A function description may quote a section name. Only treat a complete
+    // line as a header, and only accept a routine contract immediately after it.
+    private static int FindLine(string text, string line, int start = 0)
+    {
+        int index;
+        while ((index = text.IndexOf(line, start, StringComparison.Ordinal)) >= 0)
+        {
+            int end = index + line.Length;
+            if ((index == 0 || text[index - 1] == '\n') &&
+                (end == text.Length || text[end] == '\n' || text[end] == '\r'))
+                return index;
+            start = end;
+        }
+        return -1;
+    }
+
+    private static int FindRoutineContext(string text, int start)
+    {
+        int index;
+        while ((index = FindLine(text, ContextHeader, start)) >= 0)
+        {
+            start = index + ContextHeader.Length;
+            int first = start;
+            while (first < text.Length && char.IsWhiteSpace(text[first]))
+                first++;
+            int end = text.IndexOf('\n', first);
+            if (end < 0)
+                end = text.Length;
+            if (text.IndexOf("GetTargetRoutineID(hour)", first, end - first, StringComparison.Ordinal) >= 0)
+                return index;
+        }
+        return -1;
+    }
 
     internal static string Enrich(string documentation)
     {
-        int contextIndex = documentation.IndexOf(ContextHeader, StringComparison.Ordinal);
-        if (contextIndex < 0 ||
-            documentation.IndexOf("GetTargetRoutineID", contextIndex, StringComparison.Ordinal) < 0 ||
-            documentation.IndexOf(GuidanceHeader, StringComparison.Ordinal) >= 0)
+        if (string.IsNullOrEmpty(documentation))
+            return documentation;
+        int contextIndex = FindRoutineContext(documentation, 0);
+        if (contextIndex < 0 || FindLine(documentation, GuidanceHeader) >= 0)
             return documentation;
 
         // Keep the caller's NPC-specific context verbatim; invoke no callback.
-        return documentation.Insert(contextIndex, AuthoringGuidance + "\n\n");
+        string guidance = contextIndex >= 2 && documentation[contextIndex - 2] == '\r'
+            ? WindowsGuidance + "\r\n\r\n"
+            : AuthoringGuidance + "\n\n";
+        return documentation.Insert(contextIndex, guidance);
     }
 
     internal static List<string> CorrectGenerationDialog(List<string> dialog)
@@ -141,16 +242,26 @@ internal static class RoutineDocumentation
         List<string>? corrected = null;
         for (int i = 0; i < dialog.Count; i++)
         {
-            string prompt = dialog[i];
-            if (!prompt.EndsWith(StockVarietyInstruction, StringComparison.Ordinal) ||
-                prompt.IndexOf("--- AVAILABLE FUNCTIONS ---", StringComparison.Ordinal) < 0 ||
-                prompt.IndexOf("GetTargetRoutineID(hour)", StringComparison.Ordinal) < 0 ||
-                prompt.IndexOf("Create a daily routine script for an NPC with the following character description:", StringComparison.Ordinal) < 0)
+            string? prompt = dialog[i];
+            if (prompt == null)
+                continue;
+            var trimmed = prompt.AsSpan().TrimEnd();
+            if (!trimmed.EndsWith(StockVarietyInstruction.AsSpan(), StringComparison.Ordinal))
+                continue;
+
+            int catalogIndex = FindLine(prompt, CatalogHeader);
+            if (catalogIndex < 0)
+                continue;
+            int contextIndex = FindRoutineContext(prompt, catalogIndex);
+            if (contextIndex < 0 || FindLine(prompt, GenerationRequest, contextIndex) < 0)
                 continue;
 
             corrected ??= new List<string>(dialog);
-            corrected[i] = prompt.Substring(0, prompt.Length - StockVarietyInstruction.Length) +
-                ImprovedVarietyInstruction;
+            int instructionIndex = trimmed.Length - StockVarietyInstruction.Length;
+            corrected[i] = prompt.Substring(0, catalogIndex) +
+                CompactGenerationCatalog(prompt.Substring(catalogIndex, contextIndex - catalogIndex)) +
+                prompt.Substring(contextIndex, instructionIndex - contextIndex) +
+                ImprovedVarietyInstruction + prompt.Substring(trimmed.Length);
         }
         return corrected ?? dialog;
     }

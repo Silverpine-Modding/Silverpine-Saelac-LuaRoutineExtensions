@@ -19,22 +19,31 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid =
         "renegadex.silverpine.luaroutineextensions";
     public const string PluginName = "Lua Routine Extensions";
-    public const string PluginVersion = "1.1.1";
+    public const string PluginVersion = "1.1.2";
 
     private static readonly FieldInfo? LuaAccessibleFunctionsField =
         typeof(LuaEntity).GetField(
             "luaAccessibleFunctions",
             BindingFlags.NonPublic | BindingFlags.Static);
 
+    private static readonly Dictionary<string, CurrentEvent> EventsByName = IndexEnumNames<CurrentEvent>();
+    private static readonly Dictionary<string, NPCName> NpcsByName = IndexEnumNames<NPCName>();
+    private const int MaxDistinctWarnings = 64;
     private static readonly object WarningLock = new();
-    private static readonly HashSet<string> EmittedWarnings =
-        new(StringComparer.Ordinal);
+    private static readonly HashSet<(string Category, string Value)> EmittedWarnings = new();
+    private static readonly string EventNames = string.Join(", ", Enum.GetNames(typeof(CurrentEvent)));
 
     private static ManualLogSource Log = null!;
 
     private void Awake()
     {
         Log = Logger;
+
+        // Silverpine destroys bootstrap hosts. Patches remain for the process,
+        // and a changed inference or editor API must not disable runtime support.
+        InstallPatch(typeof(WeekdayCompatibilityPatch));
+        InstallPatch(typeof(RoutineDocumentationPatch));
+        InstallPatch(typeof(RoutineGenerationPromptPatch));
 
         if (LuaAccessibleFunctionsField?.GetValue(null)
             is not List<LuaAccessibleFunction> registry)
@@ -66,29 +75,24 @@ public sealed class Plugin : BaseUnityPlugin
         Logger.LogInfo(
             $"Registered {registered} custom-character Lua routine " +
             "functions.");
+    }
 
-        // Silverpine destroys bootstrap plugin hosts. These compatibility and
-        // documentation patches must remain for the process.
+    private void InstallPatch(Type patch)
+    {
         try
         {
-            Harmony.CreateAndPatchAll(typeof(Plugin).Assembly, PluginGuid);
-            Logger.LogInfo(
-                "Installed Lua compatibility support, enhanced " +
-                "routine-generation documentation and corrected " +
-                "the base-game daily-variety prompt example.");
+            Harmony.CreateAndPatchAll(patch, PluginGuid);
+            Logger.LogInfo($"Installed {patch.Name}.");
         }
         catch (Exception exception)
         {
-            Logger.LogError(
-                "Could not install all Lua compatibility/documentation patches. " +
-                "Registered Lua functions remain available. " + exception);
+            Logger.LogError($"Could not install {patch.Name}: {exception}");
         }
     }
 
-    private static IEnumerable<LuaAccessibleFunction> CreateFunctions()
+    internal static IEnumerable<LuaAccessibleFunction> CreateFunctions()
     {
-        string eventNames = "eventName is a quoted, case-insensitive string: " +
-            string.Join(", ", Enum.GetNames(typeof(CurrentEvent))) + ".";
+        string eventNames = "eventName is a quoted, case-insensitive string: " + EventNames + ".";
 
         yield return new LuaAccessibleFunction(
             "Events",
@@ -165,16 +169,20 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string eventName = context.GetArgument<string>(0);
+        if (!TryArgument(context, 0, "Events.IsActive", out string eventName))
+            return new ValueTask<int>(context.Return(false));
         bool result = false;
 
         try
         {
-            if (TryParseEvent(eventName, out CurrentEvent currentEvent)
-                && CurrentEventsSystem.Instance != null)
+            var events = CurrentEventsSystem.Instance;
+            if (TryParseEvent(eventName, out CurrentEvent currentEvent) && events != null)
             {
-                result = CurrentEventsSystem.Instance.IsEventActive(
-                    currentEvent);
+                // Mirror 1.7.3 GetActiveEvents without building the entire list.
+                // Only Mirel needs a loaded NPC, and Orson takes precedence.
+                result = DaysUntil(events, currentEvent) == 0 &&
+                    (currentEvent != CurrentEvent.MirelAtTavern ||
+                     events.GetDaysUntilEvent(CurrentEvent.OrsonAtTavern) != 0);
             }
         }
         catch (Exception exception)
@@ -193,17 +201,15 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string eventName = context.GetArgument<string>(0);
+        if (!TryArgument(context, 0, "Events.GetDaysUntil", out string eventName))
+            return new ValueTask<int>(context.Return(-1d));
         double result = -1d;
 
         try
         {
-            if (TryParseEvent(eventName, out CurrentEvent currentEvent)
-                && CurrentEventsSystem.Instance != null)
-            {
-                result = CurrentEventsSystem.Instance.GetDaysUntilEvent(
-                    currentEvent);
-            }
+            var events = CurrentEventsSystem.Instance;
+            if (TryParseEvent(eventName, out CurrentEvent currentEvent) && events != null)
+                result = DaysUntil(events, currentEvent);
         }
         catch (Exception exception)
         {
@@ -221,7 +227,8 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string npcName = context.GetArgument<string>(0);
+        if (!TryArgument(context, 0, "NPC.IsVendorActive", out string npcName))
+            return new ValueTask<int>(context.Return(false));
         bool result = false;
 
         try
@@ -242,8 +249,10 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string npcName = context.GetArgument<string>(0);
-        string activity = context.GetArgument<string>(1);
+        const string query = "NPC.IsBaseRoutineActivity";
+        if (!TryArgument(context, 0, query, out string npcName) ||
+            !TryArgument(context, 1, query, out string activity))
+            return new ValueTask<int>(context.Return(false));
         bool result = false;
 
         try
@@ -267,7 +276,8 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string npcName = context.GetArgument<string>(0);
+        if (!TryArgument(context, 0, "NPC.HasGivenKeys", out string npcName))
+            return new ValueTask<int>(context.Return(false));
         bool result = false;
 
         try
@@ -288,9 +298,11 @@ public sealed class Plugin : BaseUnityPlugin
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
-        string firstNpcName = context.GetArgument<string>(0);
-        string secondNpcName = context.GetArgument<string>(1);
-        double maximumDistance = context.GetArgument<double>(2);
+        const string query = "NPC.IsWithinDistance";
+        if (!TryArgument(context, 0, query, out string firstNpcName) ||
+            !TryArgument(context, 1, query, out string secondNpcName) ||
+            !TryArgument(context, 2, query, out double maximumDistance))
+            return new ValueTask<int>(context.Return(false));
         bool result = false;
 
         try
@@ -300,17 +312,17 @@ public sealed class Plugin : BaseUnityPlugin
                 || maximumDistance < 0d)
             {
                 WarnOnce(
-                    $"distance-value:{maximumDistance}",
+                    "distance-value",
                     "NPC.IsWithinDistance requires a finite, " +
                     "non-negative maximumDistance.");
             }
             else if (TryResolveNpc(firstNpcName, out NeuralNPC firstNpc)
                 && TryResolveNpc(secondNpcName, out NeuralNPC secondNpc))
             {
-                float distance = Vector2Int.Distance(
+                result = WithinTileDistance(
                     firstNpc.transform.GetVector2IntPosition(),
-                    secondNpc.transform.GetVector2IntPosition());
-                result = distance <= maximumDistance;
+                    secondNpc.transform.GetVector2IntPosition(),
+                    maximumDistance);
             }
         }
         catch (Exception exception)
@@ -324,24 +336,58 @@ public sealed class Plugin : BaseUnityPlugin
         return new ValueTask<int>(context.Return(result));
     }
 
+    private static bool TryArgument<T>(
+        in LuaFunctionExecutionContext context, int index, string query, out T value)
+    {
+        if (index < context.ArgumentCount && context.Arguments[index].TryRead<T>(out value!))
+            return true;
+
+        if (ReserveWarning("invalid-argument", query, out bool last))
+        {
+            string expected = typeof(T) == typeof(string) ? "string" : "number";
+            WriteWarning($"{query} expects a {expected} at argument {index + 1}.", last);
+        }
+        value = default!;
+        return false;
+    }
+
+    private static bool WithinTileDistance(Vector2Int first, Vector2Int second, double maximum)
+    {
+        // Match Lua's double precision even at an exact diagonal boundary.
+        double dx = (double)first.x - second.x;
+        double dy = (double)first.y - second.y;
+        return Math.Sqrt(dx * dx + dy * dy) <= maximum;
+    }
+
+    private static Dictionary<string, T> IndexEnumNames<T>() where T : struct, Enum
+    {
+        var result = new Dictionary<string, T>(StringComparer.OrdinalIgnoreCase);
+        foreach (string name in Enum.GetNames(typeof(T)))
+            result.Add(name, (T)Enum.Parse(typeof(T), name));
+        return result;
+    }
+
+    private static int DaysUntil(CurrentEventsSystem events, CurrentEvent currentEvent)
+    {
+        if (WorldInfoManager.Instance == null)
+            return -1;
+        if (currentEvent == CurrentEvent.MirelAtTavern &&
+            (NeuralNPC.neuralNPCs == null ||
+             !NeuralNPC.neuralNPCs.TryGetValue(NPCName.Mirel, out var mirel) || mirel == null))
+            return -1;
+        return events.GetDaysUntilEvent(currentEvent);
+    }
+
     private static bool TryParseEvent(
         string eventName,
         out CurrentEvent currentEvent)
     {
-        if (Enum.TryParse(
-                eventName?.Trim(),
-                ignoreCase: true,
-                out currentEvent)
-            && Enum.IsDefined(typeof(CurrentEvent), currentEvent))
-        {
+        string name = eventName?.Trim() ?? "";
+        if (EventsByName.TryGetValue(name, out currentEvent))
             return true;
-        }
 
-        WarnOnce(
-            "invalid-event:" + eventName,
-            $"Unknown Lua routine event name \"{eventName}\". Expected " +
-            string.Join(", ", Enum.GetNames(typeof(CurrentEvent))) + ".");
-        currentEvent = default;
+        if (ReserveWarning("invalid-event", name, out bool last))
+            WriteWarning($"Unknown Lua routine event name \"{name}\". Expected {EventNames}.", last);
         return false;
     }
 
@@ -357,23 +403,26 @@ public sealed class Plugin : BaseUnityPlugin
             return false;
         }
 
-        if (Enum.TryParse(
-                trimmedName,
-                ignoreCase: true,
-                out NPCName parsedName)
-            && NeuralNPC.neuralNPCs.TryGetValue(parsedName, out npc)
-            && npc != null)
+        if (NpcsByName.TryGetValue(trimmedName, out NPCName parsedName))
         {
-            return true;
+            if (parsedName >= NPCName.CustomNPCSlot1)
+            {
+                if (ReserveWarning("npc-slot", trimmedName, out bool last))
+                    WriteWarning($"Use the custom NPC's given name in Lua instead of the save-specific slot {parsedName}.", last);
+                return false;
+            }
+            if (NeuralNPC.neuralNPCs.TryGetValue(parsedName, out npc) && npc != null)
+                return true;
         }
 
-        foreach (NeuralNPC candidate in NeuralNPC.neuralNPCs.Values)
+        // Base names are already indexed. Check the live custom handlers so
+        // misses need no GetComponent calls and names cannot survive save swaps.
+        foreach (CustomNPCHandler handler in CustomNPCHandler.customNPCHandlers)
         {
-            if (candidate != null
-                && string.Equals(
-                    candidate.GetFinalName(),
-                    trimmedName,
-                    StringComparison.OrdinalIgnoreCase))
+            if (handler != null && handler.slot >= NPCName.CustomNPCSlot1 &&
+                string.Equals(handler.customContentName, trimmedName, StringComparison.OrdinalIgnoreCase) &&
+                NeuralNPC.neuralNPCs.TryGetValue(handler.slot, out var candidate) && candidate != null &&
+                candidate.TryGetComponent(out CustomNPCHandler current) && current == handler)
             {
                 npc = candidate;
                 return true;
@@ -387,10 +436,8 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void WarnUnknownNpc(string npcName)
     {
-        WarnOnce(
-            "unknown-npc:" + npcName,
-            $"Lua routine query could not find a loaded NPC named " +
-            $"\"{npcName}\".");
+        if (ReserveWarning("unknown-npc", npcName, out bool last))
+            WriteWarning($"Lua routine query could not find a loaded NPC named \"{npcName}\".", last);
     }
 
     private static void WarnNpcQueryFailure(
@@ -406,13 +453,26 @@ public sealed class Plugin : BaseUnityPlugin
 
     private static void WarnOnce(string key, string message)
     {
+        if (ReserveWarning("query", key, out bool last))
+            WriteWarning(message, last);
+    }
+
+    private static bool ReserveWarning(string category, string value, out bool last)
+    {
         lock (WarningLock)
         {
-            if (!EmittedWarnings.Add(key))
-                return;
+            last = false;
+            if (EmittedWarnings.Count >= MaxDistinctWarnings || !EmittedWarnings.Add((category, value)))
+                return false;
+            last = EmittedWarnings.Count == MaxDistinctWarnings;
+            return true;
         }
+    }
 
-        if (Log != null)
-            Log.LogWarning(message);
+    private static void WriteWarning(string message, bool last)
+    {
+        if (last)
+            message += " Further Lua query warnings are suppressed for this session.";
+        Log?.LogWarning(message);
     }
 }

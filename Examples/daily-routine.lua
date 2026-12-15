@@ -12,13 +12,13 @@ function GetTargetRoutineID(hour)
 
     if hour >= 9 and hour < 11 and day % 3 == 0 then
         if NPC and NPC.IsVendorActive and NPC.IsVendorActive("Hayden") then
-            return "shop_at_bakery"
+            return "sample_bakery_visit"
         end
     end
 
-    if hour >= 14 and hour < 16 and day % 5 == 0 then
+    if hour == 13 and day % 5 == 0 then
         if NPC and NPC.IsVendorActive and NPC.IsVendorActive("Rosalyn") then
-            return "shop_at_herbalist"
+            return "sample_herbalist_visit"
         end
     end
 
@@ -28,7 +28,7 @@ function GetTargetRoutineID(hour)
 
     if hour >= 19 and hour < 22 and Events and Events.IsActive then
         if Events.IsActive("MirelAtTavern") or Events.IsActive("OrsonAtTavern") then
-            return "drink_at_tavern"
+            return "sample_tavern_visit"
         end
     end
 
